@@ -1,23 +1,28 @@
-import base64
 import io
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.units import mm
+from reportlab.lib.utils import ImageReader
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.pdfgen import canvas
 import streamlit as st
-import streamlit.components.v1 as components
 from streamlit_drawable_canvas import st_canvas
 
 
 st.set_page_config(
-    page_title="維修單填寫與分享系統",
+    page_title="維修單填寫與 LINE 分享系統",
     page_icon="🛠️",
     layout="centered",
 )
 
 BASE_DIR = Path(__file__).resolve().parent
 SIGNATURE_DIR = BASE_DIR / "signatures"
+PDF_DIR = BASE_DIR / "pdfs"
 
 # 符合手機分享圖面寬度、不跳列的雙虛線
 MOBILE_DOUBLE_DASH = "- - - - - - - - - - - - - - - - - - -"
@@ -57,8 +62,8 @@ def check_has_drawn_signature(image_data: np.ndarray | None) -> bool:
     return bool((arr < 250).any())
 
 
-def _get_font(size: int = 15) -> ImageFont.ImageFont:
-    """取得支援中文的字型；若無系統中文字型則退回預設字型"""
+def _get_pil_font(size: int = 15) -> ImageFont.ImageFont:
+    """取得支援中文的 PIL 字型；若無則退回預設字型"""
     font_candidates = [
         "C:/Windows/Fonts/msjh.ttc",
         "C:/Windows/Fonts/mingliu.ttc",
@@ -78,7 +83,7 @@ def draw_filename_top_left(img: Image.Image, filename_text: str) -> Image.Image:
     """將 PNG 檔名印在簽名圖面左上方"""
     canvas_img = img.convert("RGBA").copy()
     draw = ImageDraw.Draw(canvas_img, "RGBA")
-    font = _get_font(size=15)
+    font = _get_pil_font(size=15)
 
     pad_x = 8
     pad_y = 5
@@ -115,13 +120,13 @@ def save_signature_png(
     save_dir: Path = SIGNATURE_DIR,
 ) -> tuple[bool, str, bytes | None, str]:
     """
-    將手寫簽名畫布存成 PNG 檔（左上方印上檔名）：
+    將手寫簽名畫布存成 PNG 檔（左上方印上檔名，供合成 PDF 使用）：
     回傳 (是否成功, 訊息或存檔路徑, PNG bytes, png_filename)
     """
     png_filename = f"簽名_{order_no}.png"
 
     if not check_has_drawn_signature(image_data):
-        return False, "畫布上尚無筆畫，未產生 PNG 簽名檔。", None, png_filename
+        return False, "畫布上尚無筆畫，PDF 將保留空白簽名框。", None, png_filename
 
     arr = np.asarray(image_data)
     if arr.dtype != np.uint8:
@@ -145,66 +150,158 @@ def save_signature_png(
     return True, str(png_path), buf.getvalue(), png_filename
 
 
-def build_repair_txt(
-    order_no: str,
-    order_date: str,
-    created_at: str,
-    customer_name: str,
-    tax_id: str,
-    phone: str,
-    location: str,
-    work_desc: str,
-    fee: int,
-    signer_name: str,
-    has_drawn_signature: bool,
-    png_saved_path: str | None,
-    blank_signature_box: bool,
-) -> str:
-    """組合維修單文字檔內容（雙虛線符合手機分享寬度、不跳列）"""
-    sig_status = "已於手寫畫布簽名" if has_drawn_signature else "未於畫布繪製筆畫"
-    base_sig = f"{signer_name.strip() or '（未填寫）'}（{sig_status}）"
-    signature_line = (
-        f"{base_sig} / 簽名欄:[          ]"
-        if blank_signature_box
-        else base_sig
-    )
-    png_line = f"簽名圖檔:{Path(png_saved_path).name}\n" if png_saved_path else ""
-
-    content = (
-        f"{MOBILE_DOUBLE_DASH}\n"
-        f"維修單號:{order_no}\n"
-        f"開單日期:{order_date}\n"
-        f"建檔時間:{created_at}\n"
-        f"{MOBILE_DOUBLE_DASH}\n"
-        f"客戶名稱:{customer_name.strip()}\n"
-        f"統一編號:{tax_id.strip() or '無'}\n"
-        f"聯絡電話:{phone.strip()}\n"
-        f"施作地點:{location.strip()}\n"
-        f"維修費用:NT$ {fee:,}\n"
-        f"{MOBILE_DOUBLE_DASH}\n"
-        f"施作內容:{work_desc.strip()}\n"
-        f"{MOBILE_DOUBLE_DASH}\n"
-        f"客戶簽名:{signature_line}\n"
-        f"{png_line}"
-        f"{MOBILE_DOUBLE_DASH}\n"
-    )
-    return content
+def _register_pdf_cjk_font() -> str:
+    """註冊 reportlab 中文字型，找不到時退回 Helvetica"""
+    candidates = [
+        ("Msjh", "C:/Windows/Fonts/msjh.ttc"),
+        ("MingLiu", "C:/Windows/Fonts/mingliu.ttc"),
+        ("NotoCJK", "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc"),
+    ]
+    for font_name, font_path in candidates:
+        if Path(font_path).exists():
+            try:
+                if font_name not in pdfmetrics.getRegisteredFontNames():
+                    pdfmetrics.registerFont(TTFont(font_name, font_path, subfontIndex=0))
+                return font_name
+            except Exception:
+                continue
+    return "Helvetica"
 
 
-def build_share_text(
+def build_repair_pdf(
     order_data: dict,
-    full_txt: str,
+    png_bytes: bytes | None = None,
+    png_filename: str | None = None,
+) -> bytes:
+    """將維修單欄位、施作內容與簽名 PNG 合成為單頁 A4 PDF"""
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=A4)
+    _, height = A4
+    font_name = _register_pdf_cjk_font()
+
+    margin_x = 18 * mm
+    y = height - 22 * mm
+
+    c.setFont(font_name, 18)
+    c.drawString(margin_x, y, "維 修 單 紀 錄")
+    y -= 10 * mm
+
+    c.setFont(font_name, 11)
+    lines = [
+        f"維修單號：{order_data['order_no']}    開單日期：{order_data['order_date']}",
+        f"建檔時間：{order_data['created_at']}",
+        f"客戶名稱：{order_data['customer_name']}    統一編號：{order_data['tax_id'] or '無'}",
+        f"聯絡電話：{order_data['phone']}",
+        f"施作地點：{order_data['location']}",
+        f"維修費用：NT$ {order_data['fee']:,}",
+    ]
+    for line in lines:
+        c.drawString(margin_x, y, line)
+        y -= 7 * mm
+
+    y -= 3 * mm
+    c.drawString(margin_x, y, "施作內容：")
+    y -= 6 * mm
+
+    work_desc = order_data.get("work_desc", "")
+    text_obj = c.beginText(margin_x, y)
+    text_obj.setFont(font_name, 10.5)
+    text_obj.setLeading(15)
+    chunk_size = 38
+    for para in work_desc.splitlines() or [work_desc]:
+        if not para:
+            text_obj.textLine("")
+            continue
+        for i in range(0, len(para), chunk_size):
+            text_obj.textLine(para[i : i + chunk_size])
+    c.drawText(text_obj)
+
+    y = text_obj.getY() - 12 * mm
+    c.drawString(margin_x, y, f"客戶簽名：{order_data['signer_name']}")
+    y -= 6 * mm
+
+    box_w = 135 * mm
+    box_h = 50 * mm
+    box_y = max(25 * mm, y - box_h)
+    c.rect(margin_x, box_y, box_w, box_h)
+
+    if png_bytes:
+        img_reader = ImageReader(io.BytesIO(png_bytes))
+        c.drawImage(
+            img_reader,
+            margin_x + 2 * mm,
+            box_y + 2 * mm,
+            width=box_w - 4 * mm,
+            height=box_h - 4 * mm,
+            preserveAspectRatio=True,
+            mask="auto",
+        )
+        if png_filename:
+            c.setFont(font_name, 9)
+            c.drawString(margin_x, box_y - 5 * mm, f"簽名圖檔：{png_filename}")
+    else:
+        c.setFont(font_name, 10)
+        c.drawString(margin_x + 6 * mm, box_y + box_h / 2, "（空白簽名框）")
+
+    c.showPage()
+    c.save()
+    return buf.getvalue()
+
+
+def save_repair_pdf(
+    order_data: dict,
+    png_bytes: bytes | None = None,
+    png_filename: str | None = None,
+    save_dir: Path = PDF_DIR,
+) -> tuple[str, bytes]:
+    """儲存維修單 PDF 至本機並回傳 (存檔路徑, PDF bytes)"""
+    pdf_bytes = build_repair_pdf(order_data, png_bytes=png_bytes, png_filename=png_filename)
+    save_dir.mkdir(parents=True, exist_ok=True)
+    pdf_filename = f"維修單_{order_data['order_no']}.pdf"
+    pdf_path = save_dir / pdf_filename
+    pdf_path.write_bytes(pdf_bytes)
+    return str(pdf_path), pdf_bytes
+
+
+def build_line_pdf_share_text(
+    order_data: dict,
+    pdf_filename: str,
+    pdf_saved_path: str,
+    public_pdf_url: str,
     share_format: str,
     max_length: int,
 ) -> str:
-    """依指定格式與字元長度上限產生分享用文字"""
+    """組合要帶入 LINE 分享視窗的 PDF 檔資訊與 PDF 內容"""
+    png_note = f"\n簽名圖檔:{order_data['png_filename']}" if order_data.get("png_filename") else ""
+    sig_note = "已手寫簽名" if order_data.get("has_drawn_signature") else "空白簽名框"
+    link_line = f"\nPDF 連結:{public_pdf_url.strip()}" if public_pdf_url.strip() else ""
+
+    header = (
+        f"{MOBILE_DOUBLE_DASH}\n"
+        f"PDF 檔名:{pdf_filename}\n"
+        f"本機路徑:{pdf_saved_path}{link_line}\n"
+        f"{MOBILE_DOUBLE_DASH}\n"
+    )
+
     if share_format == "完整維修單格式":
-        raw_text = full_txt.strip()
-    else:
-        png_note = f"\n簽名圖檔:{order_data['png_filename']}" if order_data.get("png_filename") else ""
-        sig_note = "已手寫簽名" if order_data.get("has_drawn_signature") else "未繪製筆畫"
-        raw_text = (
+        body = (
+            f"維修單號:{order_data['order_no']}\n"
+            f"開單日期:{order_data['order_date']}\n"
+            f"建檔時間:{order_data['created_at']}\n"
             f"{MOBILE_DOUBLE_DASH}\n"
+            f"客戶名稱:{order_data['customer_name']}\n"
+            f"統一編號:{order_data['tax_id'] or '無'}\n"
+            f"聯絡電話:{order_data['phone']}\n"
+            f"施作地點:{order_data['location']}\n"
+            f"維修費用:NT$ {order_data['fee']:,}\n"
+            f"{MOBILE_DOUBLE_DASH}\n"
+            f"施作內容:{order_data['work_desc']}\n"
+            f"{MOBILE_DOUBLE_DASH}\n"
+            f"客戶簽名:{order_data['signer_name']}（{sig_note}）{png_note}\n"
+            f"{MOBILE_DOUBLE_DASH}"
+        )
+    else:
+        body = (
             f"維修單 #{order_data['order_no']}（{order_data['order_date']}）\n"
             f"客戶:{order_data['customer_name']}（統編:{order_data['tax_id'] or '無'}）\n"
             f"電話:{order_data['phone']}\n"
@@ -213,8 +310,9 @@ def build_share_text(
             f"施作內容:{order_data['work_desc']}\n"
             f"簽名:{order_data['signer_name']}（{sig_note}）{png_note}\n"
             f"{MOBILE_DOUBLE_DASH}"
-        ).strip()
+        )
 
+    raw_text = (header + body).strip()
     limit = max(100, int(max_length))
     if len(raw_text) <= limit:
         return raw_text
@@ -222,78 +320,6 @@ def build_share_text(
     suffix = "…（已達字數上限）"
     keep_len = max(1, limit - len(suffix))
     return raw_text[:keep_len].rstrip() + suffix
-
-
-def render_multi_file_share_button(
-    txt_content: str,
-    txt_filename: str,
-    png_bytes: bytes | None,
-    png_filename: str | None,
-    share_caption: str,
-) -> None:
-    """透過瀏覽器 Web Share API 分享維修單文字檔與簽名 PNG 圖檔兩個檔案"""
-    txt_b64 = base64.b64encode(txt_content.encode("utf-8-sig")).decode("ascii")
-    has_png = bool(png_bytes and png_filename)
-    png_b64 = base64.b64encode(png_bytes).decode("ascii") if has_png else ""
-    safe_png_name = png_filename or "signature.png"
-    safe_caption = share_caption.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n")
-
-    html_code = f"""
-    <div style="margin: 6px 0;">
-      <button id="shareFilesBtn" style="
-        width: 100%;
-        padding: 10px 14px;
-        font-size: 15px;
-        font-weight: 600;
-        border-radius: 8px;
-        border: 1px solid #d0d7de;
-        background-color: #ffffff;
-        color: #1f2328;
-        cursor: pointer;
-      ">📤 分享兩個檔案（維修單 .txt + 簽名 .png）</button>
-      <div id="shareFileStatus" style="font-size: 12px; color: #57606a; margin-top: 6px;"></div>
-    </div>
-    <script>
-      function b64ToFile(b64, filename, mimeType) {{
-        const byteCharacters = atob(b64);
-        const byteNumbers = new Array(byteCharacters.length);
-        for (let i = 0; i < byteCharacters.length; i++) {{
-          byteNumbers[i] = byteCharacters.charCodeAt(i);
-        }}
-        const byteArray = new Uint8Array(byteNumbers);
-        return new File([byteArray], filename, {{ type: mimeType }});
-      }}
-
-      document.getElementById("shareFilesBtn").addEventListener("click", async () => {{
-        const statusEl = document.getElementById("shareFileStatus");
-        try {{
-          const files = [
-            b64ToFile("{txt_b64}", "{txt_filename}", "text/plain;charset=utf-8")
-          ];
-          const hasPng = {"true" if has_png else "false"};
-          if (hasPng) {{
-            files.push(b64ToFile("{png_b64}", "{safe_png_name}", "image/png"));
-          }}
-
-          if (navigator.canShare && navigator.canShare({{ files }})) {{
-            await navigator.share({{
-              title: "維修單與簽名檔",
-              text: "{safe_caption}",
-              files: files
-            }});
-            statusEl.textContent = "已開啟系統分享面板，可選擇 LINE / Telegram 傳送檔案。";
-          }} else {{
-            statusEl.textContent = "此瀏覽器不支援直接多檔分享，請使用上方「下載維修單文字檔 (.txt)」與「下載簽名圖檔 (.png)」後再傳送。";
-          }}
-        }} catch (err) {{
-          if (err && err.name !== "AbortError") {{
-            statusEl.textContent = "分享未完成或受瀏覽器限制，請改用上方下載按鈕取得兩個檔案。";
-          }}
-        }}
-      }});
-    </script>
-    """
-    components.html(html_code, height=74)
 
 
 # --- 初始化 Session 狀態 ---
@@ -345,7 +371,7 @@ with st.form("repair_order_form"):
     st.subheader("三、客戶簽名")
     signer_name = st.text_input("客戶簽名（姓名）*", placeholder="請輸入簽署人姓名")
 
-    st.write(f"客戶手寫簽名畫布（存檔時將於左上方印上 `簽名_{order_no}.png`）：")
+    st.write(f"客戶手寫簽名畫布（存檔時將於左上方印上 `簽名_{order_no}.png` 並嵌入 PDF）：")
     sig_col1, sig_col2 = st.columns(2)
     with sig_col1:
         canvas_height = st.slider("畫布高度（px）", min_value=120, max_value=320, value=200, step=20)
@@ -378,9 +404,8 @@ with st.form("repair_order_form"):
 
     image_data = canvas_result.image_data if canvas_result is not None else None
     has_drawn_signature = check_has_drawn_signature(image_data)
-    blank_signature_box = st.checkbox("同時在文字檔中保留空白簽名框框", value=False)
 
-    submitted = st.form_submit_button("📄 產生維修單文字檔與簽名 PNG", type="primary", use_container_width=True)
+    submitted = st.form_submit_button("📄 產生維修單 PDF", type="primary", use_container_width=True)
 
 if submitted:
     errors = []
@@ -402,29 +427,9 @@ if submitted:
             st.error(err)
     else:
         png_ok, png_info, png_bytes, png_fname = save_signature_png(image_data, order_no)
-        saved_path = png_info if png_ok else None
+        saved_png_path = png_info if png_ok else None
 
-        txt_content = build_repair_txt(
-            order_no=order_no,
-            order_date=order_date,
-            created_at=created_at_str,
-            customer_name=customer_name,
-            tax_id=tax_id,
-            phone=phone,
-            location=location,
-            work_desc=work_desc,
-            fee=int(fee),
-            signer_name=signer_name,
-            has_drawn_signature=has_drawn_signature,
-            png_saved_path=saved_path,
-            blank_signature_box=blank_signature_box,
-        )
-        st.session_state.generated_txt = txt_content
-        st.session_state.generated_filename = f"維修單_{order_no}.txt"
-        st.session_state.signature_png_bytes = png_bytes
-        st.session_state.signature_png_filename = png_fname
-        st.session_state.signature_png_path = saved_path
-        st.session_state.order_meta = {
+        order_meta = {
             "order_no": order_no,
             "order_date": order_date,
             "created_at": created_at_str,
@@ -439,72 +444,57 @@ if submitted:
             "png_filename": png_fname if png_ok else "",
         }
 
-        st.success(f"維修單 `{order_no}` 文字檔已產生！")
+        pdf_saved_path, pdf_bytes = save_repair_pdf(
+            order_data=order_meta,
+            png_bytes=png_bytes if png_ok else None,
+            png_filename=png_fname if png_ok else None,
+        )
+
+        st.session_state.signature_png_bytes = png_bytes
+        st.session_state.signature_png_filename = png_fname
+        st.session_state.generated_pdf_bytes = pdf_bytes
+        st.session_state.generated_pdf_filename = f"維修單_{order_no}.pdf"
+        st.session_state.generated_pdf_path = pdf_saved_path
+        st.session_state.order_meta = order_meta
+
+        st.success(f"維修單 `{order_no}` PDF 已產生！")
+        st.info(f"PDF 已存檔：`{pdf_saved_path}`")
         if png_ok:
-            st.success(f"簽名 PNG 已存檔（左上方已印上檔名）：`{saved_path}`")
+            st.info(f"簽名圖檔已嵌入 PDF（左上方已印檔名）：`{saved_png_path}`")
         else:
             st.info(png_info)
 
 st.divider()
 
-# --- 預覽、下載與分享視窗區 ---
-st.subheader("四、文字檔預覽、下載與分享視窗")
+# --- PDF 下載與 LINE 分享區 ---
+st.subheader("四、維修單 PDF 下載與 LINE 分享")
 
-if "generated_txt" in st.session_state and "order_meta" in st.session_state:
-    preview_txt = st.session_state.generated_txt
-    filename = st.session_state.generated_filename
+if "generated_pdf_bytes" in st.session_state and "order_meta" in st.session_state:
     order_meta = st.session_state.order_meta
+    pdf_bytes = st.session_state.generated_pdf_bytes
+    pdf_filename = st.session_state.generated_pdf_filename
+    pdf_saved_path = st.session_state.generated_pdf_path
 
-    st.markdown(
-        f"""
-        <div style="
-            font-family: monospace;
-            white-space: nowrap;
-            overflow-x: auto;
-            background-color: #f6f8fa;
-            border: 1px solid #d0d7de;
-            border-radius: 6px;
-            padding: 12px;
-            font-size: 13px;
-            line-height: 1.5;
-        ">{preview_txt.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('\n', '<br>')}</div>
-        """,
-        unsafe_allow_html=True,
+    st.download_button(
+        label="📄 下載維修單 (.pdf)",
+        data=pdf_bytes,
+        file_name=pdf_filename,
+        mime="application/pdf",
+        use_container_width=True,
     )
-
-    dl_col1, dl_col2 = st.columns(2)
-    with dl_col1:
-        st.download_button(
-            label="⬇️ 下載維修單文字檔 (.txt)",
-            data=preview_txt.encode("utf-8-sig"),
-            file_name=filename,
-            mime="text/plain",
-            use_container_width=True,
-        )
-    with dl_col2:
-        if st.session_state.get("signature_png_bytes"):
-            st.download_button(
-                label="🖼️ 下載簽名圖檔 (.png)",
-                data=st.session_state.signature_png_bytes,
-                file_name=st.session_state.signature_png_filename,
-                mime="image/png",
-                use_container_width=True,
-            )
-        else:
-            st.button("🖼️ 無簽名 PNG 可下載", disabled=True, use_container_width=True)
 
     if st.session_state.get("signature_png_bytes"):
         st.image(
             st.session_state.signature_png_bytes,
-            caption=f"已存檔簽名圖（左上方已印檔名）：{st.session_state.signature_png_filename}",
+            caption=f"已嵌入 PDF 的簽名圖（左上方已印檔名）：{st.session_state.signature_png_filename}",
             width=320,
         )
 
-    st.markdown("#### 分享連結格式與字數上限設定")
+    st.markdown("#### LINE 分享視窗設定（帶入 PDF 檔資訊與 PDF 內容）")
     opt_col1, opt_col2 = st.columns(2)
     with opt_col1:
         share_format = st.selectbox(
-            "分享文字格式",
+            "PDF 內容分享格式",
             ["精簡分享版", "完整維修單格式"],
             index=0,
         )
@@ -513,34 +503,28 @@ if "generated_txt" in st.session_state and "order_meta" in st.session_state:
             "分享文字長度上限（字元）",
             min_value=200,
             max_value=2000,
-            value=800,
+            value=900,
             step=50,
         )
 
-    share_text = build_share_text(
+    public_pdf_url = st.text_input(
+        "公開 PDF 下載連結（選填，若有 HTTPS 網址可一併附在 LINE 訊息中）",
+        placeholder="例如：https://example.com/pdfs/維修單_202612221026.pdf",
+    )
+
+    share_text = build_line_pdf_share_text(
         order_data=order_meta,
-        full_txt=preview_txt,
+        pdf_filename=pdf_filename,
+        pdf_saved_path=pdf_saved_path,
+        public_pdf_url=public_pdf_url,
         share_format=share_format,
         max_length=share_max_len,
     )
     st.caption(f"目前分享帶入字數：{len(share_text)} / {share_max_len} 字元")
-    st.text_area("分享連結帶入文字預覽", value=share_text, height=130, disabled=True)
+    st.text_area("LINE 分享視窗帶入內容預覽", value=share_text, height=160, disabled=True)
 
-    render_multi_file_share_button(
-        txt_content=preview_txt,
-        txt_filename=filename,
-        png_bytes=st.session_state.get("signature_png_bytes"),
-        png_filename=st.session_state.get("signature_png_filename"),
-        share_caption=share_text,
-    )
-
-    share_col1, share_col2 = st.columns(2)
-    with share_col1:
-        line_share_url = f"https://line.me/R/msg/text/?{quote(share_text)}"
-        st.link_button("開啟LINE分享視窗", url=line_share_url, use_container_width=True)
-
-    with share_col2:
-        tg_share_url = f"https://t.me/share/url?url={quote(' ')}&text={quote(share_text)}"
-        st.link_button("開啟TELEGRAM分享視窗", url=tg_share_url, use_container_width=True)
+    line_share_url = f"https://line.me/R/msg/text/?{quote(share_text)}"
+    st.link_button("開啟LINE分享視窗", url=line_share_url, use_container_width=True)
+    st.caption("提示：LINE 分享視窗會帶入 PDF 檔名、路徑／連結與 PDF 內容；若需在 LINE 聊天室附上實體 PDF 檔，請先按上方「下載維修單 (.pdf)」再於 LINE 選擇檔案傳送。")
 else:
-    st.info("請先填寫上方表單並點擊「產生維修單文字檔與簽名 PNG」，即可預覽內容並開啟 LINE 或 TELEGRAM 分享視窗。")
+    st.info("請先填寫上方表單並點擊「產生維修單 PDF」，即可下載並開啟 LINE 分享視窗。")

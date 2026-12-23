@@ -3,6 +3,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
 import numpy as np
+import pypdfium2 as pdfium
 from PIL import Image, ImageDraw, ImageFont
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.units import mm
@@ -23,6 +24,7 @@ st.set_page_config(
 BASE_DIR = Path(__file__).resolve().parent
 SIGNATURE_DIR = BASE_DIR / "signatures"
 PDF_DIR = BASE_DIR / "pdfs"
+ORDER_IMAGE_DIR = BASE_DIR / "order_images"
 
 # 符合手機分享圖面寬度、不跳列的雙虛線
 MOBILE_DOUBLE_DASH = "- - - - - - - - - - - - - - - - - - -"
@@ -263,6 +265,30 @@ def save_repair_pdf(
     return str(pdf_path), pdf_bytes
 
 
+def render_pdf_to_png(
+    pdf_bytes: bytes,
+    order_no: str,
+    scale: float = 2.0,
+    save_dir: Path = ORDER_IMAGE_DIR,
+) -> tuple[str, bytes]:
+    """將維修單 PDF 第 1 頁渲染為單張 PNG 圖片並存檔"""
+    doc = pdfium.PdfDocument(pdf_bytes)
+    page = doc[0]
+    bitmap = page.render(scale=scale)
+    pil_img = bitmap.to_pil().convert("RGB")
+    page.close()
+    doc.close()
+
+    save_dir.mkdir(parents=True, exist_ok=True)
+    img_filename = f"維修單_{order_no}.png"
+    img_path = save_dir / img_filename
+    pil_img.save(img_path, format="PNG", optimize=True)
+
+    buf = io.BytesIO()
+    pil_img.save(buf, format="PNG", optimize=True)
+    return str(img_path), buf.getvalue()
+
+
 def build_line_pdf_share_text(
     order_data: dict,
     pdf_filename: str,
@@ -405,7 +431,7 @@ with st.form("repair_order_form"):
     image_data = canvas_result.image_data if canvas_result is not None else None
     has_drawn_signature = check_has_drawn_signature(image_data)
 
-    submitted = st.form_submit_button("📄 產生維修單 PDF", type="primary", use_container_width=True)
+    submitted = st.form_submit_button("📄 產生維修單 PDF 與單張 PNG", type="primary", use_container_width=True)
 
 if submitted:
     errors = []
@@ -449,16 +475,25 @@ if submitted:
             png_bytes=png_bytes if png_ok else None,
             png_filename=png_fname if png_ok else None,
         )
+        order_img_path, order_img_bytes = render_pdf_to_png(
+            pdf_bytes=pdf_bytes,
+            order_no=order_no,
+            scale=2.0,
+        )
 
         st.session_state.signature_png_bytes = png_bytes
         st.session_state.signature_png_filename = png_fname
         st.session_state.generated_pdf_bytes = pdf_bytes
         st.session_state.generated_pdf_filename = f"維修單_{order_no}.pdf"
         st.session_state.generated_pdf_path = pdf_saved_path
+        st.session_state.order_img_bytes = order_img_bytes
+        st.session_state.order_img_filename = f"維修單_{order_no}.png"
+        st.session_state.order_img_path = order_img_path
         st.session_state.order_meta = order_meta
 
-        st.success(f"維修單 `{order_no}` PDF 已產生！")
+        st.success(f"維修單 `{order_no}` PDF 與單張 PNG 已產生！")
         st.info(f"PDF 已存檔：`{pdf_saved_path}`")
+        st.info(f"單張維修單 PNG 已存檔：`{order_img_path}`")
         if png_ok:
             st.info(f"簽名圖檔已嵌入 PDF（左上方已印檔名）：`{saved_png_path}`")
         else:
@@ -466,28 +501,41 @@ if submitted:
 
 st.divider()
 
-# --- PDF 下載與 LINE 分享區 ---
-st.subheader("四、維修單 PDF 下載與 LINE 分享")
+# --- PDF / 單張 PNG 下載與 LINE 分享區 ---
+st.subheader("四、維修單下載（PDF / 單張 PNG）與 LINE 分享")
 
 if "generated_pdf_bytes" in st.session_state and "order_meta" in st.session_state:
     order_meta = st.session_state.order_meta
     pdf_bytes = st.session_state.generated_pdf_bytes
     pdf_filename = st.session_state.generated_pdf_filename
     pdf_saved_path = st.session_state.generated_pdf_path
+    order_img_bytes = st.session_state.get("order_img_bytes")
+    order_img_filename = st.session_state.get("order_img_filename", f"維修單_{order_meta['order_no']}.png")
 
-    st.download_button(
-        label="📄 下載維修單 (.pdf)",
-        data=pdf_bytes,
-        file_name=pdf_filename,
-        mime="application/pdf",
-        use_container_width=True,
-    )
+    dl_col1, dl_col2 = st.columns(2)
+    with dl_col1:
+        st.download_button(
+            label="📄 下載維修單 (.pdf)",
+            data=pdf_bytes,
+            file_name=pdf_filename,
+            mime="application/pdf",
+            use_container_width=True,
+        )
+    with dl_col2:
+        if order_img_bytes:
+            st.download_button(
+                label="🖼️ 下載整張維修單 (.png)",
+                data=order_img_bytes,
+                file_name=order_img_filename,
+                mime="image/png",
+                use_container_width=True,
+            )
 
-    if st.session_state.get("signature_png_bytes"):
+    if order_img_bytes:
         st.image(
-            st.session_state.signature_png_bytes,
-            caption=f"已嵌入 PDF 的簽名圖（左上方已印檔名）：{st.session_state.signature_png_filename}",
-            width=320,
+            order_img_bytes,
+            caption=f"維修單單張 PNG 預覽（存檔後可直接傳到 LINE）：{order_img_filename}",
+            use_container_width=True,
         )
 
     st.markdown("#### LINE 分享視窗設定（帶入 PDF 檔資訊與 PDF 內容）")
@@ -525,6 +573,6 @@ if "generated_pdf_bytes" in st.session_state and "order_meta" in st.session_stat
 
     line_share_url = f"https://line.me/R/msg/text/?{quote(share_text)}"
     st.link_button("開啟LINE分享視窗", url=line_share_url, use_container_width=True)
-    st.caption("提示：LINE 分享視窗會帶入 PDF 檔名、路徑／連結與 PDF 內容；若需在 LINE 聊天室附上實體 PDF 檔，請先按上方「下載維修單 (.pdf)」再於 LINE 選擇檔案傳送。")
+    st.caption("手機操作建議：先按「下載整張維修單 (.png)」存到相簿或檔案，再於 LINE 聊天室直接選取圖片傳送；若需文字摘要則按「開啟LINE分享視窗」。")
 else:
-    st.info("請先填寫上方表單並點擊「產生維修單 PDF」，即可下載並開啟 LINE 分享視窗。")
+    st.info("請先填寫上方表單並點擊「產生維修單 PDF 與單張 PNG」，即可下載並開啟 LINE 分享視窗。")

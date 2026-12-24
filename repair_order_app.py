@@ -22,6 +22,7 @@ st.set_page_config(
 )
 
 BASE_DIR = Path(__file__).resolve().parent
+FONT_DIR = BASE_DIR / "fonts"
 SIGNATURE_DIR = BASE_DIR / "signatures"
 PDF_DIR = BASE_DIR / "pdfs"
 ORDER_IMAGE_DIR = BASE_DIR / "order_images"
@@ -64,20 +65,37 @@ def check_has_drawn_signature(image_data: np.ndarray | None) -> bool:
     return bool((arr < 250).any())
 
 
+def _candidate_cjk_fonts() -> list[Path]:
+    """依優先順序回傳可能的繁體中文字型路徑"""
+    candidates = [
+        FONT_DIR / "NotoSansTC-Regular.ttf",
+        FONT_DIR / "NotoSansTC-VariableFont_wght.ttf",
+        FONT_DIR / "NotoSansCJKtc-Regular.otf",
+        FONT_DIR / "cwTeXFangSong.ttf",
+        FONT_DIR / "cwTeXKai.ttf",
+        Path("C:/Windows/Fonts/msjh.ttc"),
+        Path("C:/Windows/Fonts/mingliu.ttc"),
+        Path("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc"),
+        Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+        Path("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"),
+    ]
+    if FONT_DIR.exists():
+        for ext in ("*.ttf", "*.otf", "*.ttc"):
+            for p in sorted(FONT_DIR.glob(ext)):
+                if p not in candidates:
+                    candidates.insert(0, p)
+    return candidates
+
+
 def _get_pil_font(size: int = 15) -> ImageFont.ImageFont:
     """取得支援中文的 PIL 字型；若無則退回預設字型"""
-    font_candidates = [
-        "C:/Windows/Fonts/msjh.ttc",
-        "C:/Windows/Fonts/mingliu.ttc",
-        "C:/Windows/Fonts/arial.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-    ]
-    for path in font_candidates:
-        if Path(path).exists():
-            try:
-                return ImageFont.truetype(path, size=size)
-            except Exception:
-                continue
+    for font_path in _candidate_cjk_fonts():
+        if not font_path.exists() or font_path.stat().st_size == 0:
+            continue
+        try:
+            return ImageFont.truetype(str(font_path), size=size)
+        except Exception:
+            continue
     return ImageFont.load_default()
 
 
@@ -152,34 +170,44 @@ def save_signature_png(
     return True, str(png_path), buf.getvalue(), png_filename
 
 
-def _register_pdf_cjk_font() -> str:
-    """註冊 reportlab 中文字型，找不到時退回 Helvetica"""
-    candidates = [
-        ("Msjh", "C:/Windows/Fonts/msjh.ttc"),
-        ("MingLiu", "C:/Windows/Fonts/mingliu.ttc"),
-        ("NotoCJK", "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc"),
-    ]
-    for font_name, font_path in candidates:
-        if Path(font_path).exists():
-            try:
-                if font_name not in pdfmetrics.getRegisteredFontNames():
-                    pdfmetrics.registerFont(TTFont(font_name, font_path, subfontIndex=0))
-                return font_name
-            except Exception:
-                continue
-    return "Helvetica"
+def _register_pdf_cjk_font() -> tuple[str, Path | None]:
+    """
+    註冊 ReportLab 繁體中文字型。
+    回傳 (font_name, 使用的字型路徑)；若失敗則退回 Helvetica 與 None。
+    """
+    registered = set(pdfmetrics.getRegisteredFontNames())
+    font_name = "RepairOrderCJK"
+
+    for font_path in _candidate_cjk_fonts():
+        if not font_path.exists() or font_path.stat().st_size == 0:
+            continue
+        try:
+            if font_name not in registered:
+                suffix = font_path.suffix.lower()
+                if suffix == ".ttc":
+                    pdfmetrics.registerFont(
+                        TTFont(font_name, str(font_path), subfontIndex=0)
+                    )
+                else:
+                    pdfmetrics.registerFont(TTFont(font_name, str(font_path)))
+                registered.add(font_name)
+            return font_name, font_path
+        except Exception:
+            continue
+
+    return "Helvetica", None
 
 
 def build_repair_pdf(
     order_data: dict,
     png_bytes: bytes | None = None,
     png_filename: str | None = None,
-) -> bytes:
-    """將維修單欄位、施作內容與簽名 PNG 合成為單頁 A4 PDF"""
+) -> tuple[bytes, Path | None]:
+    """將維修單欄位、施作內容與簽名 PNG 合成為單頁 A4 PDF，並回傳 (PDF bytes, 使用的字型路徑)"""
     buf = io.BytesIO()
     c = canvas.Canvas(buf, pagesize=A4)
     _, height = A4
-    font_name = _register_pdf_cjk_font()
+    font_name, used_font_path = _register_pdf_cjk_font()
 
     margin_x = 18 * mm
     y = height - 22 * mm
@@ -247,7 +275,7 @@ def build_repair_pdf(
 
     c.showPage()
     c.save()
-    return buf.getvalue()
+    return buf.getvalue(), used_font_path
 
 
 def save_repair_pdf(
@@ -255,14 +283,18 @@ def save_repair_pdf(
     png_bytes: bytes | None = None,
     png_filename: str | None = None,
     save_dir: Path = PDF_DIR,
-) -> tuple[str, bytes]:
-    """儲存維修單 PDF 至本機並回傳 (存檔路徑, PDF bytes)"""
-    pdf_bytes = build_repair_pdf(order_data, png_bytes=png_bytes, png_filename=png_filename)
+) -> tuple[str, bytes, Path | None]:
+    """儲存維修單 PDF 至本機並回傳 (存檔路徑, PDF bytes, 使用的字型路徑)"""
+    pdf_bytes, used_font_path = build_repair_pdf(
+        order_data,
+        png_bytes=png_bytes,
+        png_filename=png_filename,
+    )
     save_dir.mkdir(parents=True, exist_ok=True)
     pdf_filename = f"維修單_{order_data['order_no']}.pdf"
     pdf_path = save_dir / pdf_filename
     pdf_path.write_bytes(pdf_bytes)
-    return str(pdf_path), pdf_bytes
+    return str(pdf_path), pdf_bytes, used_font_path
 
 
 def render_pdf_to_png(
@@ -364,7 +396,6 @@ with col_head2:
 order_date, order_no = generate_order_ids(st.session_state.order_generated_at)
 created_at_str = st.session_state.order_generated_at.strftime("%Y-%m-%d %H:%M")
 
-# 自動帶入的日期與單號資訊卡
 info_c1, info_c2 = st.columns(2)
 info_c1.text_input("自動產生日期", value=order_date, disabled=True)
 info_c2.text_input("自動產生維修單號（日期+時間，不含秒）", value=order_no, disabled=True)
@@ -470,7 +501,7 @@ if submitted:
             "png_filename": png_fname if png_ok else "",
         }
 
-        pdf_saved_path, pdf_bytes = save_repair_pdf(
+        pdf_saved_path, pdf_bytes, used_font_path = save_repair_pdf(
             order_data=order_meta,
             png_bytes=png_bytes if png_ok else None,
             png_filename=png_fname if png_ok else None,
@@ -486,12 +517,20 @@ if submitted:
         st.session_state.generated_pdf_bytes = pdf_bytes
         st.session_state.generated_pdf_filename = f"維修單_{order_no}.pdf"
         st.session_state.generated_pdf_path = pdf_saved_path
+        st.session_state.pdf_used_font_path = str(used_font_path) if used_font_path else None
         st.session_state.order_img_bytes = order_img_bytes
         st.session_state.order_img_filename = f"維修單_{order_no}.png"
         st.session_state.order_img_path = order_img_path
         st.session_state.order_meta = order_meta
 
         st.success(f"維修單 `{order_no}` PDF 與單張 PNG 已產生！")
+        if used_font_path:
+            st.caption(f"PDF 使用字型：`{used_font_path}`")
+        else:
+            st.warning(
+                "找不到可用的繁體中文字型，PDF 將退回 Helvetica，中文可能顯示為方塊。"
+                "請將 NotoSansTC-Regular.ttf 放入專案的 fonts/ 資料夾並重新部署。"
+            )
         st.info(f"PDF 已存檔：`{pdf_saved_path}`")
         st.info(f"單張維修單 PNG 已存檔：`{order_img_path}`")
         if png_ok:
@@ -511,6 +550,11 @@ if "generated_pdf_bytes" in st.session_state and "order_meta" in st.session_stat
     pdf_saved_path = st.session_state.generated_pdf_path
     order_img_bytes = st.session_state.get("order_img_bytes")
     order_img_filename = st.session_state.get("order_img_filename", f"維修單_{order_meta['order_no']}.png")
+
+    if not st.session_state.get("pdf_used_font_path"):
+        st.warning(
+            "目前 PDF 未載入繁體中文字型（退回 Helvetica），請將字型檔放入 `fonts/` 後重新產生。"
+        )
 
     dl_col1, dl_col2 = st.columns(2)
     with dl_col1:
